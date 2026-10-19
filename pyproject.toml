@@ -12,3 +12,8 @@ unity-account-expiry-status = "unity_user_resources_misc.unity_account_expiry_st
 
 [tool.black]
 line-length = 100
+
+[dependency-groups]
+dev = [
+    "prek>=0.5.6",
+]
