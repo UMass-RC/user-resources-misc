@@ -18,6 +18,7 @@ from unity_user_resources_misc import fmt_bold, fmt_link, fmt_red, fmt_table
 * queries the account portal's expiry API to determine when the current user is scheduled to expire
 * if it's soon, print a warning message
 * also make the same check for the owners of any PI groups the current user is a member of
+    * unless those group owners are immortal, then there's no need to check
 
 During the expiration process, the user is idle-locked and then later disabled.
 A warning is only printed out for the idle-lock, not for the disabling.
@@ -38,21 +39,6 @@ def fmt_count(word: str, count: int | float, singular_suffix="", plural_suffix="
         return f"{count:.1f} {word}{singular_suffix if count == 1 else plural_suffix}"
 
 
-def timedelta2str(x: timedelta):
-    hours, minutes, seconds = x.seconds // 3600, x.seconds % 3600 // 60, x.seconds % 60
-    seconds += x.microseconds / 1000 / 1000
-    if x.days >= 1:
-        return fmt_count("day", x.days)
-    elif hours >= 1:
-        return fmt_count("hour", hours)
-    elif minutes >= 1:
-        return fmt_count("minute", minutes)
-    elif seconds >= 1:
-        return fmt_count("second", seconds)
-    else:
-        return f"{(x.microseconds / 1000 / 1000):.1f} seconds"
-
-
 # these are not constants so that the test cases can change the styling on the fly
 PORTAL = lambda: fmt_link("https://account.unityhpc.org", "Unity account portal")
 POLICY = lambda: fmt_link(
@@ -65,8 +51,8 @@ def print_idlelock_warning(time_until_idlelock: timedelta):
         "\n".join(
             [
                 fmt_red(fmt_bold("Account Expiration Warning")),
-                f"Your account is scheduled to be idle-locked in {timedelta2str(time_until_idlelock)}.",
-                f"To prevent this, simply log in to the {PORTAL()}.",
+                f"Your account is scheduled to be locked in {time_until_idlelock.days} days due to a lapse in credential verification.",
+                f"To verify your credentials, simply log in to the {PORTAL()}. SSH login doesn't verify your credentials.",
                 f"For more information, see our {POLICY()}.",
                 "",
             ]
@@ -77,17 +63,21 @@ def print_idlelock_warning(time_until_idlelock: timedelta):
 def print_pi_group_owner_disable_warning(group_data: list[tuple]):
     if len(group_data) == 0:
         return
-    group_data = [(x, y, timedelta2str(z)) for x, y, z in group_data]
+    group_data = [(x, y, str(z.days)) for x, y, z in group_data]
     print(fmt_red(fmt_bold("PI Group Owner Expiration Warning")))
     if len(group_data) == 1:
-        group_name, owner, remaining = group_data[0]
-        print(f"The owner of PI group '{group_name}' is scheduled to be disabled in {remaining}.")
-        print(f"To prevent this, the group owner '{owner}' must simply log in to the {PORTAL()}.")
+        group_name, owner, days = group_data[0]
+        print(f"The owner of PI group '{group_name}' is scheduled to be disabled in {days} days.")
+        print(
+            f"To prevent this, the group owner '{owner}' must verify credentials by logging in to the {PORTAL()}."
+        )
     else:
         print("The owners of the following PI groups are scheduled to be disabled:")
-        table = [["Group Name", "Owner Username", "Time until Disable"]] + group_data
+        table = [["Group Name", "Owner Username", "Days Until Disabled"]] + group_data
         print("\n".join(fmt_table(table)))
-        print(f"To prevent this, each group owner must simply log in to the {PORTAL()}.")
+        print(
+            f"To prevent this, each group owner must verify credentials by logging in to the {PORTAL()}."
+        )
     print(f"For more information, see our {POLICY()}.")
     print()
 
@@ -114,13 +104,16 @@ def time_until(_date: str) -> timedelta:
 
 def _main():
     username = pwd.getpwuid(os.getuid())[0]
+    ignore_users = ["root"] + grp.getgrnam("immortal").gr_mem
+    if username in ignore_users:
+        return
     pi_group_warnings = []
     for gidnumber in os.getgroups():
         group_name = grp.getgrgid(gidnumber)[0]
         if not group_name.startswith("pi_"):
             continue
         owner_username = group_name[3:]
-        if owner_username == username:
+        if owner_username in ignore_users or owner_username == username:
             continue
         owner_data = get_expiry_data(owner_username)
         remaining = time_until(owner_data["disable_date"])
@@ -133,7 +126,7 @@ def _main():
     time_until_idlelock = time_until(data["idlelock_date"])
     if DEBUG:
         print(f"{time_until_idlelock=}")
-    elif time_until_idlelock.days <= IDLELOCK_WARNING_THRESHOLD_DAYS:
+    if time_until_idlelock.days <= IDLELOCK_WARNING_THRESHOLD_DAYS:
         print_idlelock_warning(time_until_idlelock)
 
 
@@ -150,4 +143,7 @@ def main():
             syslog.syslog(syslog.LOG_ERR, "timeout")
         else:
             syslog.syslog(syslog.LOG_ERR, traceback.format_exc())
-        sys.exit(1)
+            sys.exit(1)
+
+if __name__ == "__main__":
+    main()

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from unittest.mock import _patch, patch
 
 from unity_user_resources_misc import temp_env
-from unity_user_resources_misc.unity_account_expiry_warning import _main, timedelta2str
+from unity_user_resources_misc.unity_account_expiry_warning import _main
 
 """
 see CONTRIBUTING.md for instructions on how to run tests
@@ -34,6 +34,11 @@ class MockHTTPResponse:
         return self._bytes
 
 
+class MockGroup:
+    def __init__(self, members):
+        self.gr_mem = members
+
+
 class TestCleanupQuotas(unittest.TestCase):
     patches: list[_patch]
     stdout_buffer: io.StringIO | None
@@ -44,11 +49,15 @@ class TestCleanupQuotas(unittest.TestCase):
         data: dict[str, dict[str, str]],
         current_user: str,
         current_user_groups: list[str] | None = None,
+        immortal_users: list[str] | None = None,
         idlelock_thresh=-1,
         group_thresh=-1,
-        debug=False,
+        debug=True,
     ):
-        current_user_groups = [] if current_user_groups is None else current_user_groups
+        current_user_groups = current_user_groups or []
+        immortal_users = immortal_users or []
+        all_group_names = current_user_groups + ["immortal"]
+        group_members = {"immortal": MockGroup(immortal_users)}
 
         def urlopen(url: str, **kwargs):
             _, query_param = url.split("?")
@@ -63,8 +72,9 @@ class TestCleanupQuotas(unittest.TestCase):
             patch(f"{prefix}.request.urlopen", urlopen),
             patch(f"{prefix}.os.getuid", lambda: 1),
             patch(f"{prefix}.pwd.getpwuid", lambda uidnumber: [current_user]),
-            patch(f"{prefix}.os.getgroups", lambda: range(len(current_user_groups))),
-            patch(f"{prefix}.grp.getgrgid", lambda gid: [current_user_groups[gid]]),
+            patch(f"{prefix}.os.getgroups", lambda: range(len(all_group_names))),
+            patch(f"{prefix}.grp.getgrgid", lambda gid: [all_group_names[gid]]),
+            patch(f"{prefix}.grp.getgrnam", lambda gid: group_members[gid]),
             patch(f"{prefix}.DEBUG", debug),
         ]
         for p in self.patches:
@@ -154,7 +164,6 @@ class TestCleanupQuotas(unittest.TestCase):
             current_user="foo",
             current_user_groups=["pi_bar"],
             group_thresh=1,
-            debug=True,
         )
         self.run_test()
         self.assert_test_results(idlelock_warning=False, group_warnings=["bar"])
@@ -169,15 +178,42 @@ class TestCleanupQuotas(unittest.TestCase):
             current_user="foo",
             current_user_groups=["pi_bar", "pi_baz"],
             group_thresh=1,
-            debug=True,
         )
         self.run_test()
         self.assert_test_results(idlelock_warning=False, group_warnings=["bar", "baz"])
 
+    def test_ignore_immortal_group_owner(self):
+        self.configure_test(
+            {
+                "foo": {"idlelock_date": days_from_today(100)},
+                "bar": {"disable_date": days_from_today(1)},
+                "baz": {"disable_date": days_from_today(1)},
+            },
+            current_user="foo",
+            current_user_groups=["pi_bar", "pi_baz"],
+            group_thresh=1,
+            immortal_users=["baz"],
+        )
+        self.run_test()
+        self.assert_test_results(idlelock_warning=False, group_warnings=["bar"])
+
+    def test_ignore_root_current_user(self):
+        self.configure_test({}, current_user="root")
+        self.run_test()
+        self.assert_test_results(idlelock_warning=False, group_warnings=[])
+
+    def test_ignore_immortal_current_user(self):
+        self.configure_test({}, current_user="foo", immortal_users=["foo"])
+        self.run_test()
+        self.assert_test_results(idlelock_warning=False, group_warnings=[])
+
     def _show_output(self, env: dict | None = None):
         # account warning
         self.configure_test(
-            {"foo": {"idlelock_date": days_from_today(1)}}, current_user="foo", idlelock_thresh=1
+            {"foo": {"idlelock_date": days_from_today(1)}},
+            current_user="foo",
+            idlelock_thresh=1,
+            debug=False,
         )
         self.run_test(env)
         assert self.stdout_buffer is not None
@@ -193,6 +229,7 @@ class TestCleanupQuotas(unittest.TestCase):
             current_user="foo",
             current_user_groups=["pi_bar"],
             group_thresh=1,
+            debug=False,
         )
         self.run_test(env)
         assert self.stdout_buffer is not None
@@ -209,6 +246,7 @@ class TestCleanupQuotas(unittest.TestCase):
             current_user="foo",
             current_user_groups=["pi_bar", "pi_baz"],
             group_thresh=1,
+            debug=False,
         )
         self.run_test(env)
         assert self.stdout_buffer is not None
@@ -233,24 +271,3 @@ class TestCleanupQuotas(unittest.TestCase):
         print("no style:")
         print("---")
         self._show_output({"TERM": "dumb"})
-
-
-class TestTimeDelta2Str(unittest.TestCase):
-    def test_timedelta2str(self):
-        cases = {
-            timedelta(): "0.0 seconds",
-            timedelta(microseconds=0.5 * 1000 * 1000): "0.5 seconds",
-            timedelta(microseconds=999999): "1.0 seconds",
-            timedelta(seconds=1): "1 second",
-            timedelta(seconds=59): "59 seconds",
-            timedelta(minutes=1): "1 minute",
-            timedelta(minutes=1, seconds=59): "1 minute",
-            timedelta(minutes=59, seconds=59): "59 minutes",
-            timedelta(hours=1): "1 hour",
-            timedelta(hours=1, minutes=59, seconds=59): "1 hour",
-            timedelta(hours=23, minutes=59, seconds=59): "23 hours",
-            timedelta(days=1): "1 day",
-            timedelta(days=999): "999 days",
-        }
-        for _input, expected_output in cases.items():
-            self.assertEqual(expected_output, timedelta2str(_input))
